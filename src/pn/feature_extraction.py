@@ -1,5 +1,5 @@
 import numpy as np
-import os, sys, math, re
+import os, sys, math, re, json
 import matplotlib.pyplot as plt
 import pandas as pd
 import torch
@@ -7,147 +7,216 @@ import scipy.signal as signal
 from pathlib import Path
 import mne
 from inspect import signature
-
+import pandas as pd
 
 from intanutil import intan_rhd as intan 
 from pn.sig_proc import * 
 
+def simple_align(data):
+    amplifier_timing = data["amplifier_timing"]
 
+    vx_t = data["cursor_timestamps"]
+    vy_t = data["cursor_timestamps"]
 
+    vx = data["dx"]
+    vy = data["dy"]
 
-def load_pn_ccout_from_path(file_path):
-    '''
-    TODO: use Path or os.path for path variables
+    # 1. Find shared overlap between amp, vx, and vy
+    start = max(amplifier_timing[0], vx_t[0], vy_t[0])
+    end = min(amplifier_timing[-1], vx_t[-1], vy_t[-1])
 
-    '''
-    ###############
-    # from the intan
-    rhd_data = intan.read_data(file_path + '/info.rhd', dat=True, rescale_to_voltage=False)
-    
-    # amplifier data
-    amplifier_data = rhd_data['amplifier_data']  # amplifier data 
-    amplifier_timing = rhd_data['t_amplifier']
-    
-    ########################################
-    # Arduino timing sync data from the intan 
+    print("Overlap start:", start)
+    print("Overlap end:", end)
+    print("Overlap duration:", end - start)
 
-    try:
-        trigger_data = rhd_data['board_dig_in_data'][0,:]
-        trigger_timing = rhd_data['t_dig']
-        trigger_data = np.asarray(intan_arduino_trigger, dtype="int")
-    except:
-        print("No Trigger Found")
-        trigger_data = None
-        trigger_timing = None
-    ################
-    # from ephys
-    
-    #Load data from subfolders
-    ## Joystick Vx
-    try:
-        with open(file_path+"continuous/TaskUIJoystickVx/continuous.dat", 'rb') as ifs:
-            vx_data = np.fromfile(ifs, dtype='<i2')
-        vx_data = np.asarray(vx_data, dtype='double')
-        vx_timestamps = np.load(file_path+"continuous/TaskUIJoystickVx/timestamps.npy")   # # samples x1
-        vx_wall_clock = np.load(file_path+"continuous/TaskUIJoystickVx/wall_clocks.npy")  
-        
-        
-    except:
-        print("No Ephys Vx Data Found")
-        vx_timestamps = None
-        vx_wall_clock = None
-        vx_data = None
-    
-    #Load data from subfolders
-    ## Joystick Vy
-    try:
-        with open(file_path+"continuous/TaskUIJoystickVy/continuous.dat", 'rb') as ifs:
-            vy_data = np.fromfile(ifs, dtype='<i2')
-        vy_data = np.asarray(vy_data, dtype='double')
-        vy_timestamps = np.load(file_path+"continuous/TaskUIJoystickVy/timestamps.npy")   # # samples x1
-        vy_wall_clock = np.load(file_path+"continuous/TaskUIJoystickVy/wall_clocks.npy")  
-        
-        
-    except:
-        print("No Ephys Vy Data Found")
-        vy_timestamps = None
-        vy_wall_clock = None
-        vy_data = None
+    if end <= start:
+        raise ValueError("No overlapping time range between amplifier, vx, and vy.")
 
-    # Joystick XY
+    # 2. Trim amplifier to overlap
+    amp_mask = (amplifier_timing >= start) & (amplifier_timing <= end)
+
+    data["amplifier_data"] = data["amplifier_data"][:, amp_mask]
+    amplifier_timing = amplifier_timing[amp_mask]
+    data["amplifier_timing"] = amplifier_timing
+
+    # 3. Align joystick to trimmed amplifier timing
+    vx_upsampled = np.zeros(len(amplifier_timing), dtype=np.float32)
+    # vx_valid_mask = (amplifier_timing >= vx_t[0]) & (amplifier_timing <= vx_t[-1])
+    cur_vx_idx = 0
+    for index, cur_timestamp in enumerate(amplifier_timing):
+        # if not vx_valid_mask[index]:
+        #     continue
+        while (cur_vx_idx < len(vx_t) - 1 and vx_t[cur_vx_idx + 1] <= cur_timestamp):
+            cur_vx_idx += 1
+        vx_upsampled[index] = vx[cur_vx_idx]
+    vy_upsampled = np.zeros(len(amplifier_timing), dtype=np.float32)
+    # vy_valid_mask = (amplifier_timing >= vy_t[0]) & (amplifier_timing <= vy_t[-1])
+    cur_vy_idx = 0
+    for index, cur_timestamp in enumerate(amplifier_timing):
+        # if not vy_valid_mask[index]:
+        #     continue
+        while (cur_vy_idx < len(vy_t) - 1 and vy_t[cur_vy_idx + 1] <= cur_timestamp):
+            cur_vy_idx += 1
+        vy_upsampled[index] = vy[cur_vy_idx]
+
+    # 4. Save aligned outputs
+    data["vx_upsampled"] = vx_upsampled
+    data["vy_upsampled"] = vy_upsampled
+
+    data["dx_upsampled"] = vx_upsampled
+    data["dy_upsampled"] = vy_upsampled
+
+    data["amplifier_data_aligned"] = data["amplifier_data"]
+    data["aligned_time"] = amplifier_timing - amplifier_timing[0]
+
+    print("Aligned amplifier:", data["amplifier_data"].shape)
+    print("Aligned vx:", vx_upsampled.shape)
+    print("Aligned vy:", vy_upsampled.shape)
+
+    return data
+
+def extract_cursor_data(
+    path: str,
+    position_field: str = "cursor_position",
+    velocity_updates_only: bool = True,
+) -> pd.DataFrame:
+    """
+    Parameters
+    ----------
+    path : str
+        Path to the .jsonl file.
+    position_field : {"mouse_position", "cursor_position"}
+        Which logged position to use. In this log "cursor_position" is constant
+        (1280, 1080) for every event, so "mouse_position" is the default.
+    velocity_updates_only : bool
+        True  -> one row per velocity update (ack / update_cursor_velocity).
+        False -> one row per UI event; dx, dy are NaN where the event carries
+                 no velocity.
+ 
+    Returns
+    -------
+    DataFrame with columns:
+        t       monotonic timestamp (seconds, as logged)
+        t_rel   seconds since the first returned row
+        x, y    position at that event
+        dx, dy  velocity (vx, vy from the update_cursor_velocity command)
+        event   inner event type (ack, screen_start, ...)
+    """
+    rows = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            if rec.get("type") != "event":
+                continue
+            data = rec["data"]
+            pos = data.get(position_field)
+            orig = data.get("extra").get("original")
+            if orig is None: 
+                continue
+            if not (orig.get("command") == "update_cursor_velocity"):
+                continue
+
+ 
+            rows.append({
+                "t": rec["monotonic_timestamp"],
+                "x": pos.get("x", np.nan),
+                "y": pos.get("y", np.nan),
+                "dx": orig.get("config").get("vx", np.nan), 
+                "dy": orig.get("config").get("vy", np.nan),
+            })
+ 
+    df = pd.DataFrame(rows).sort_values("t", kind="stable").reset_index(drop=True)
+    return df
+ 
+def load_nsr105005_20khz(trial_root):
+    """
+    Load already-downsampled 1 kHz Intan data + joystick Vx/Vy/XY data.
+    This avoids loading raw 20 kHz amplifier.dat.
+    """
+
+    rhd_data = intan.read_data(
+        trial_root + "/info.rhd",
+        dat=False,
+        rescale_to_voltage=False,
+    )
+
+    n_channels = len(rhd_data["amplifier_channels"])
+
+    # ------------------------------------------------------
+    # Load 20 kHz amplifier data
+    # ------------------------------------------------------
+    amp_path = os.path.join(trial_root, "amplifier.dat")
+    time_path = os.path.join(trial_root, "time.dat")
+    start_path = os.path.join(trial_root, "monotonic_timestamp")
+
+    raw_amp = np.memmap(amp_path, dtype=np.int16, mode="r")
+
+    remainder = raw_amp.size % n_channels
+
+    if remainder != 0:
+        print(
+            f"WARNING: raw_amp size {raw_amp.size} is not divisible by "
+            f"n_channels={n_channels}. Dropping last {remainder} values."
+        )
+
+    usable_size = raw_amp.size - remainder
+    n_samples = usable_size // n_channels
+
+    raw_amp = raw_amp[:usable_size]
+
+    # File was saved sample-major: samples × channels
+    amplifier_data = raw_amp.reshape(n_samples, n_channels).T.astype(np.float32)
+
+    amplifier_timing = np.fromfile(time_path, dtype=np.int32)
+    monotonic_timestamp = np.loadtxt(start_path)
+
+    # Require exact match between amplifier data and timing.
+    if amplifier_data.shape[1] != len(amplifier_timing):
+        raise ValueError(
+            f"Mismatch: amplifier has {amplifier_data.shape[1]} samples, "
+            f"but timing has {len(amplifier_timing)} samples."
+        )
+
+    fs = 20000
+
+    amplifier_timing = amplifier_timing / fs + monotonic_timestamp
+
+    print("\n===== 1 KHZ AMPLIFIER DATA CHECK =====")
+    print("amp_path:", amp_path)
+    print("time_path:", time_path)
+    print("n_channels:", n_channels)
+    print("amplifier_data shape:", amplifier_data.shape)
+    print("amplifier_timing shape:", amplifier_timing.shape)
+    print("fs:", fs)
+    print("duration seconds:", amplifier_timing[-1] - amplifier_timing[0])
+    print("amplifier duration if 1kHz:", amplifier_data.shape[1] / fs)
+    print("=====================================\n")
+
+    # ------------------------------------------------------
+    # Load position information
+    # ------------------------------------------------------
     try:
-        with open(file_path+"continuous/TaskUIJoystickXY/continuous.dat", 'rb') as ifs:
-            xy_data = np.fromfile(ifs, dtype='<u2')
-        xy_data = np.asarray(xy_data, dtype='double')
-        xy_timestamps = np.load(file_path+"continuous/TaskUIJoystickXY/timestamps.npy")   # # samples x1
-        xy_wall_clock = np.load(file_path+"continuous/TaskUIJoystickXY/wall_clocks.npy")  
-        
-        
-        x_idxs = np.arange(0,len(xy_data), 2)
-        y_idxs = np.arange(1,len(xy_data), 2)
-        
-        x_data = xy_data[x_idxs]
-        y_data = xy_data[y_idxs]
-        
+        df = extract_cursor_data(os.path.join(trial_root, "task_ui_events.jsonl"))
+
     except:
-        print("No Ephys XY Data Found")
-        xy_timestamps = None
-        xy_wall_clock = None
-        x_data = None
-        y_data = None
-    ########################################
-    # 
-    # arduino timing sync data from the PC (Open Ephys)
-    try:
-        with open(file_path+"continuous/ArduinoAligmentSignal/continuous.dat", 'rb') as ifs:
-            ard_data = np.fromfile(ifs, dtype='<u2')
-        ard_sample_numbers = np.load(file_path+"continuous/ArduinoAligmentSignal/sample_numbers.npy")   # # samples x1
-        ard_wall_clock = np.load(file_path+"continuous/ArduinoAligmentSignal/wall_clocks.npy")  
-        ard_timestamps = np.load(file_path+"continuous/ArduinoAligmentSignal/timestamps.npy")   # # samples x1
-    except:
-        print("No Ephys Arduino Data Found")
-        ard_timestamps = None
-        ard_wall_clock = None
-        ard_data = None
-    data =   {'amplifier_data':               amplifier_data, 
-              'amplifier_timing':             amplifier_timing,
-              
-            'trigger_data':                 trigger_data,
-            'trigger_timing':               trigger_timing,
-            'xy_timestamps':                xy_timestamps,
-            'xy_wall_clock':                xy_wall_clock,
-            'x_data':                       x_data,
-            'y_data':                       y_data,
-            'vx_timestamps':                vx_timestamps,
-            'vx_wall_clock':                vx_wall_clock,
-            'vx_data':                      vx_data,
-            'vy_timestamps':                vy_timestamps,
-            'vy_wall_clock':                vy_wall_clock,
-            'vy_data':                      vy_data,
-            'ard_data':                     ard_data,
-            'ard_timestamps':               ard_timestamps,
-            'ard_wall_clock':               ard_wall_clock,
-            'fs':                           20000,
-            'ephys_fs':                     1000000000,
-           }
-    try:
-        if ('DiscreteCenterOutInference' in  os.listdir(os.path.join(file_path, 'continuous') ) ):
-            with open(file_path+"continuous/DiscreteCenterOutInference/continuous.dat", 'rb') as ifs:
-                inference_data = np.fromfile(ifs, dtype='<u2')
-            inference_data = np.asarray(inference_data, dtype='double')
-            x_idxs = np.arange(0,len(inference_data), 2)
-            y_idxs = np.arange(1,len(inference_data), 2)
-            inf_x = inference_data[x_idxs]
-            inf_y = inference_data[y_idxs]
-            inference_timestamps = np.load(file_path+"continuous/DiscreteCenterOutInference/timestamps.npy")   # # samples x1
-            inference_wall_clock = np.load(file_path+"continuous/DiscreteCenterOutInference/wall_clocks.npy")  
-        
-            data['inf_x'] = inf_x
-            data['inf_y'] = inf_y
-            data['inf_timestamps'] = inference_timestamps
-            data['inf_wall_clock'] = inference_wall_clock
-    except:
-        print("error trying to load inference data")
+        print("Error with curosr info", e)
+    #----------------------    
+    data = {
+        "amplifier_data": amplifier_data,
+        "amplifier_timing": amplifier_timing,
+
+        "cursor_timestamps": df["t"].to_numpy(),
+        "x": df["x"].to_numpy(),
+        "y": df["y"].to_numpy(),
+        "dx": df["dx"].to_numpy(),
+        "dy": df["dy"].to_numpy(),
+
+        "fs": fs,
+    }
+
     return data
 
 def load_bad_channel_indices_xlsx(path_xlsx, thresh_ohm=4_000_000):

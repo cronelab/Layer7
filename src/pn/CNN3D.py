@@ -256,51 +256,77 @@ class Config:
             
             case 1020052:
                             
-                    self.patient = Path(self.main_data_path + "/NSR-102-005").expanduser()
+                # This setup gets high validation scores but performance on 190 not a good indicator for 203
+                self.patient = Path(self.main_data_path + "/NSR-102-005").expanduser()
+
+                '''
+                recording_ids = [key for key in p5u.train_block_id.keys()]
+                train_len = int(np.floor(0.8*len(recording_ids)))
+                train_ids = recording_ids[:train_len]
+                recording_ids = train_ids
+          
+                #recording_ids = [key for key in p5u.train_block_id.keys()]
+
+                recording_ids = [175,176, 177, 188, 189, 190, 203]  #hpo on 6/25
+                recording_ids = [175,176, 177, 188, 189, 190, 201,203]  #hpo on 7/8
+
+                recording_ids = [175,176, 177, 188, 189, 190,203,203]  # X train loss ~13, 
+                recording_ids = [175,176, 177, 188, 189, 190,201,203,203]  # X # train loss ~12?
+                recording_ids = [175,176, 177, 188, 189, 190,203,211,211]  # X
+                recording_ids = [175,176, 177, 188, 189, 190,201,203,203]  # train loss ~12?
+                recording_ids = [175,176, 177, 188, 189, 190,203,211,211]  # X train loss ~15, val 11 but R2 = 0.51
+                recording_ids = [175,176, 177, 188, 189, 190,201,203,211,211]  #X  train loss ~ val ~10
+
+                # goal: train loss ~18-19, val loss ~22
+              
+                recording_ids = [222,226, 227, 231, 232, 233,234,235,235]  # S8 try this at some point R2 0.43 no hpo
+                recording_ids = [175,176, 177, 188, 189, 190, 203]  #hpo on 6/25 train ~13 val ~16 results are p bad 
+                recording_ids = [175,176, 177, 188, 189, 190, 203]  #hpo on 6/25 train ~13 val ~16 results are p bad 
+                recording_ids = [175,190,190]  #train 13.8 val 20 0.4
+                recording_ids = [175,176,177, 188, 189, 190, 190]  #train  val 20
+                recording_ids = [175,176,177, 188, 189, 190, 203,203]  #train  val 20
+                '''
+                recording_ids = [175,176, 177, 188, 189, 190, 190]  #hpo on 10/22
+
+                print('recording IDS', recording_ids)
+
+                self.recordings = []
+                for id in recording_ids:
+                    filepath = p5u.train_block_id[id].split("\\")
+                    if (os.path.exists(self.patient.joinpath(filepath[0], filepath[-1]+"_hga.pt"))):
+                        self.recordings.append(
+                            self.patient.joinpath(filepath[0], filepath[-1]+"_hga") )
+
+               # Model parameters
+                # CNNN
+                self.trial_length = 600   
+                self.num_kernels = 2
+                self.spatial_kernel_size = 3
+                self.temporal_kernel_size = 20
+                self.spatial_kernel_stride = 2
+                self.temporal_kernel_stride = 3
+                self.spatial_kernel_padding =  0 #int(self.spatial_kernel_stride/2)
+                self.temporal_kernel_padding =  0 #int(self.temporal_kernel_stride/2)
+
+                # calculat post CNN shape
+                self.xy_dim = int(( 33 - self.spatial_kernel_size) / self.spatial_kernel_stride )  + 1
+                t_dim = int(( self.trial_length - self.temporal_kernel_size) / self.temporal_kernel_stride )  + 1
+                self.in_channels: int = self.xy_dim**2 *self.num_kernels
+
+                self.rnn_hidden_size: int = 384
+                self.n_features: int = 1
+                self.n_labels: int = 2
+                self.bidirectional: bool = True
+                self.batch_size: int = 64
+                self.rnn_layers: int = 2
                 
-
-                    self.recordings = [
-                        self.patient.joinpath("Session3", "webgrid-medium-random_FIH0117_train_3_1767117503028_251230_175823_hga"),
-                        self.patient.joinpath("Session3","webgrid-medium-random_FIH0117_train_4_1767117701812_251230_180141_hga"),
-                        self.patient.joinpath("Session3", "webgrid-medium-random_FIH0117_train_5_1767117907782_251230_180507_hga"),
-                        self.patient.joinpath("Session4", "webgrid-easy_FIH0117_train_1_1767129389894_251230_211629_hga"),
-                        self.patient.joinpath("Session4", "webgrid-easy_FIH0117_train_2_1767129551453_251230_211911_hga"),
-                        self.patient.joinpath("Session4","webgrid-easy_FIH0117_train_3_1767129740140_251230_212220_hga"), # validation
-                        self.patient.joinpath("Session5", "webgrid-medium_FIH0117_train_3_1767139362911_251231_000242_hga"),  # test
-
-                    ]
-
-                    
-                    # Model parameters
-                    # CNNN
-                    self.trial_length = 350   
-                    self.num_kernels = 6
-                    self.spatial_kernel_size = 9
-                    self.temporal_kernel_size = 40
-                    self.spatial_kernel_stride = 1
-                    self.temporal_kernel_stride = 3
-                    self.spatial_kernel_padding =  0 #int(self.spatial_kernel_stride/2)
-                    self.temporal_kernel_padding =  0 #int(self.temporal_kernel_stride/2)
-
-                    # calculat post CNN shape
-                    self.xy_dim = int(( 33 - self.spatial_kernel_size) / self.spatial_kernel_stride )  + 1
-                    t_dim = int(( self.trial_length - self.temporal_kernel_size) / self.temporal_kernel_stride )  + 1
-                    self.in_channels: int = self.xy_dim**2 *self.num_kernels
-
-                    self.rnn_hidden_size: int = 384
-                    self.n_features: int = 1
-                    self.n_labels: int = 2
-                    self.bidirectional: bool = True
-                    self.batch_size: int = 64
-                    self.rnn_layers: int = 4
-                    
-                    self.cnn_dropout: float = 0.6
-                    self.rnn_dropout: float = 0.2
-                    
-                    # Training
-                    self.epochs: int = 100
-                    self.weight_decay: float = 4.5e-3
-                    self.learning_rate: float = 3e-4
+                self.cnn_dropout: float = 0.45
+                self.rnn_dropout: float = 0.4
+                
+                # Training
+                self.epochs: int = 30
+                self.weight_decay: float =0.0004
+                self.learning_rate: float = 0.0006
             case _:
                 raise ValueError("Invalid participant")
 
