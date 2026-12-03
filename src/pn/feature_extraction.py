@@ -11,6 +11,7 @@ import pandas as pd
 
 from intanutil import intan_rhd as intan 
 from pn.sig_proc import * 
+from scipy.signal import iirnotch, butter, tf2sos, sosfiltfilt, lfilter
 
 def simple_align(data):
     amplifier_timing = data["amplifier_timing"]
@@ -256,85 +257,6 @@ def filter_motion_data(PARAMETERS, data):
     data['dx_filtered'] = lowpass_filter_scipy(dx_windowed, cutoff_frequency, fs)
     data['dy_filtered'] = lowpass_filter_scipy(dy_windowed, cutoff_frequency, fs)
 
-def separate_trials_velocity(data, up_thrsh = 0.006, down_thrsh = 0.004, trial_time_s = 4, base_time_s = 0.4):
-    #TODO: deal with constants
-    
-    fs = data["fs"]
-    
-    filt_zero = np.abs(data['dx_filtered'])+np.abs(data['dy_filtered'])
-    
-    trial_state = "rest"
-
-    trial_time = int(trial_time_s*fs)
-    baseline_time = int(base_time_s*fs)
-    
-    start_idxs = []
-    end_idxs = []
-    
-    t = 0
-    while (t < len(filt_zero)):
-        match trial_state:
-            case "rest":
-                if (filt_zero[t] > up_thrsh):
-                    start_idxs.append(t-baseline_time)
-                    trial_state = "moving"
-                    t += 100
-                else:
-                    t += 1
-            case "moving":
-                if(filt_zero[t] < down_thrsh):
-                    end_idxs.append(t)
-                    trial_state = "rest"
-                    t += 100
-                else:
-                    t+=1
-            case _:
-                print("invalid state")
-    start_idxs = np.asarray(start_idxs, dtype = "int")
-    end_idxs = np.asarray(end_idxs)
-    
-    #start_idxs = start_idxs[4:]
-    #end_idxs = end_idxs[4:]
-    
-    too_long = np.where((end_idxs-start_idxs) > trial_time) 
-    
-    start_idxs = np.delete(start_idxs, too_long)
-    end_idxs = np.delete(end_idxs, too_long)
-    
-    too_short = np.where((end_idxs-start_idxs)/fs < 2)
-    start_idxs = np.delete(start_idxs, too_short)
-    end_idxs = np.delete(end_idxs, too_short)
-    
-    print(f'Discarded {len(too_long)} tasks for being too long')
-    print(f'Discarded {len(too_short)} tasks for being short')
-    start_idxs = start_idxs - baseline_time
-
-    ## really this can be combined with the previous one 
-    trial_lens = []
-    
-    trial_list = []
-    for i in range(len(start_idxs)):
-        s = start_idxs[i]
-        e = end_idxs[i]
-        num_electrodes, _ = np.shape( data['amplifier_data_aligned']  )
-        zero_padding = int(trial_time + baseline_time - (e-s) )
-    
-        padded_amp_data = data['amplifier_data_aligned'][:,s:s+int(4*fs)]
-    
-        trial_list.append( Trial( np.transpose(data['amplifier_data_aligned'][:,s:s+int(baseline_time-0.1)]),  # baseline ecog -- for now we're just taking one for all trials in file
-                                 np.hstack([ data['x_upsampled'][s:e], np.nan*np.ones(zero_padding)])  , # x pos
-                                 np.hstack([ data['y_upsampled'][s:e], np.nan*np.ones(zero_padding)]), # y pos
-                                 np.hstack([ data['vx_upsampled'][s:e], np.nan*np.ones(zero_padding)]),  # dx
-                                 np.hstack([ data['vy_upsampled'][s:e], np.nan*np.ones(zero_padding)]),
-                                 np.transpose(padded_amp_data), 
-                                 0,       # trial_type, I don't think this gets used either
-                                 fs 
-                                )
-                            )
-        trial_list[-1].set_id(i)
-        trial_lens.append(e-s)
-    return trial_list
-
 class Trial():
     def __init__(self,becog, ax, ay, adx, ady, aecog, trial_type,fs):
         self.active_x = ax
@@ -372,3 +294,45 @@ def extract_ssep_basic(PARAMETERS, trial):
         count += 1
     ssep = np.mean(amp_trial,axis=0)
     trial.add_features(ssep, 'ssep')
+
+def block_car(neural, block_size=64):
+    out = neural.astype(np.float32).copy()
+    for start in range(0, neural.shape[0], block_size):
+        end = min(start + block_size, neural.shape[0])
+        ref = neural[start:end].mean(axis=0, keepdims=True)
+        out[start:end] = neural[start:end] - ref
+    return out
+
+def notch_sos(fs, freqs=(60, 120, 180), Q=30):
+    sections = []
+    for f0 in freqs:
+        if f0 >= fs / 2:
+            continue
+        b, a = iirnotch(w0=f0, Q=Q, fs=fs)
+        sections.append(tf2sos(b, a))
+    return np.vstack(sections)
+
+def bandpass_sos(fs, low, high, order=5):
+    return butter(order, [low, high], btype="bandpass", fs=fs, output="sos")
+
+def clean_noise(x, fs=1000, freqs=(60, 120, 180), Q=30,
+              low=70, high=115, order=5, axis=-1):
+    sos = np.vstack([notch_sos(fs, freqs, Q),
+                     bandpass_sos(fs, low, high, order)])
+    y = sosfiltfilt(sos, x.astype(np.float64, copy=False), axis=axis)
+    return y.astype(np.float32)
+
+def ema_filter(x, alpha=0.3, axis=-1):
+    b = [alpha]
+    a = [1, -(1 - alpha)]
+    x = x.astype(np.float64, copy=False)
+    # initial state so that y[0] == x[0], matching your loop
+    x0 = np.take(x, [0], axis=axis)
+    zi = (1 - alpha) * x0
+    y, _ = lfilter(b, a, x, axis=axis, zi=zi)
+    return y.astype(np.float32)
+
+def smooth_1k_velocity(data, fc=8.0, order=3):
+    sos = butter(order, fc, btype="low", fs=1000, output="sos")
+    for k in ("vx_1k", "vy_1k"):
+        data["d"+k[1:2] + "_filtered"] = sosfiltfilt(sos, np.asarray(np.squeeze(data[k]), dtype=np.float64))

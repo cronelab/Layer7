@@ -770,6 +770,129 @@ def CNN3D_predict(model, test_loader):
     return tgts, preds
 
 
+def get_radial_dataloaders(config, x_set = [], y_set = []):
+    main_data_path = config.main_data_path
+    #main_data_path = '/home/becca/Data/PN_preprocessed/'
+    #subject_num = 3
+    electrode_x, electrode_y = electrode_map(probe_map_path=config.probe_map_path)
+    
+    patient = config.patient
+    recordings = config.recordings
+
+    #----------------------------
+    # load training data 
+    tr_frames = []  
+    tr_vxs = []     
+    tr_vys = [] 
+    print("Loading Train Files...")  
+    for idx, recording in enumerate(recordings[:-2]): 
+        print(f"{recording}.pt")
+        aligned_recording = torch.load( f"{recording}.pt", weights_only=False)
+        frame, vx, vy = aligned_recording
+        frame_t = len(frame)
+        frame = torch.cat(frame, dim=1)
+    
+        ## reshape according to the map
+        ordered_frame = torch.zeros(33,33,frame_t)
+        
+        for e in range(len(electrode_x)): 
+            x = electrode_x[e]
+            y = electrode_y[e]
+        
+            ordered_frame[x,y,:] = frame[e,:]
+    
+        if (config.fs_hz is not None and config.smooth_train_ms is not None and config.smooth_train_ms > 0):
+            ordered_frame = gaussian_smooth_time(ordered_frame, fs_hz=config.fs_hz, sigma_ms=float(config.smooth_train_ms))
+        if len(x_set) > 0:
+            ordered_frame = ordered_frame[x_set][:,y_set]
+
+        tr_frames.append(ordered_frame)
+
+        angle = np.arctan2(vy, vx)
+        speed = np.linalg.norm(np.vstack([vx, vy]),axis=0)
+
+        tr_vxs.append(angle)
+        tr_vys.append(speed)
+    
+    
+    val_frames = [] 
+    val_vxs = []     
+    val_vys = []     
+    print("Loading Val Files...")  
+    print(f"{recordings[-2]}.pt")
+    aligned_recording = torch.load( f"{recordings[-2]}.pt", weights_only=False)
+    frame, vx, vy = aligned_recording
+    frame_t = len(frame)
+    frame = torch.cat(frame, dim=1)
+    
+    ## reshape according to the map
+    ordered_frame = torch.zeros(33,33,frame_t)
+    
+    for e in range(len(electrode_x)): 
+        x = electrode_x[e]
+        y = electrode_y[e]
+    
+        ordered_frame[x,y,:] = frame[e,:]
+    if (config.fs_hz is not None and config.smooth_val_ms is not None and config.smooth_val_ms > 0):
+        ordered_frame = gaussian_smooth_time(ordered_frame, fs_hz=config.fs_hz, sigma_ms=float(config.smooth_val_ms))
+
+    if len(x_set) > 0:
+        ordered_frame = ordered_frame[x_set][:,y_set]
+        
+    val_frames.append(ordered_frame)
+
+    angle = np.arctan2(vy, vx)
+    speed = np.linalg.norm(np.vstack([vx, vy]),axis=0)
+    
+    val_vxs.append(angle)
+    val_vys.append(speed)
+
+    tst_frames = [] 
+    tst_vxs = []     
+    tst_vys = []     
+    print("Loading Test Files...")  
+    print(f"{recordings[-1]}.pt")
+    aligned_recording = torch.load( f"{recordings[-1]}.pt", weights_only=False)
+    frame, vx, vy = aligned_recording
+    frame_t = len(frame)
+    frame = torch.cat(frame, dim=1)
+    
+    ## reshape according to the map
+    ordered_frame = torch.zeros(33,33,frame_t)
+    
+    for e in range(len(electrode_x)): 
+        x = electrode_x[e]
+        y = electrode_y[e]
+    
+        ordered_frame[x,y,:] = frame[e,:]
+    if (config.fs_hz is not None and config.smooth_val_ms is not None and config.smooth_val_ms > 0):
+        ordered_frame = gaussian_smooth_time(ordered_frame, fs_hz=config.fs_hz, sigma_ms=float(config.smooth_val_ms))
+
+    if len(x_set) > 0:
+        ordered_frame = ordered_frame[x_set][:,y_set]
+        
+    tst_frames.append(ordered_frame)
+    
+    angle = np.arctan2(vy, vx)
+    speed = np.linalg.norm(np.vstack([vx, vy]),axis=0)
+    
+    tst_vxs.append(angle)
+    tst_vys.append(speed)
+
+    #----------
+    batch_size = 64
+    stride_length = 20
+    
+    CD_train = FrameDataset2D(tr_frames, tr_vxs, tr_vys, trial_length = config.trial_length, stride = stride_length)
+    train_loader = DataLoader(CD_train, batch_size=batch_size, shuffle=True)
+    
+    CD_valid = FrameDataset2D(val_frames, val_vxs, val_vys, trial_length = config.trial_length, stride = stride_length)
+    valid_loader = DataLoader(CD_valid, batch_size=batch_size, shuffle=True)
+    
+    CD_test = FrameDataset2D(tst_frames, tst_vxs, tst_vys, trial_length = config.trial_length, stride = stride_length)
+    test_loader = DataLoader(CD_test, batch_size=1, shuffle=False)
+
+    return train_loader, valid_loader, test_loader
 
 
 

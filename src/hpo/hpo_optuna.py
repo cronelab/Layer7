@@ -16,11 +16,13 @@ import logging
 import sys
 
 # Add parent directory to path to import modules
-sys.path.insert(0, str(Path(__file__).parent.parent))
+#sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from utils import *
-import file_loader
-import pn_demo_model as pn
+from pn.CNN3D import *
+import pn.p5_utils as p5u
+#from utils import *
+#import file_loader
+#import pn_demo_model as pn
 
 
 def train_epoch(model, optimizer, criterion, train_loader, device):
@@ -120,7 +122,7 @@ def objective(trial: Trial, subject_num, dataloaders, device, n_epochs=100, n_re
     config.trial_length = trial.suggest_int('trial_length', 50,700, step=50)
     
     # Update derived parameters
-    config.xy_dim = int((32 - config.spatial_kernel_size) / config.spatial_kernel_stride) + 1
+    config.xy_dim = int((33 - config.spatial_kernel_size) / config.spatial_kernel_stride) + 1
     config.in_channels = config.xy_dim**2 * config.num_kernels
 
     config.rnn_hidden_size = trial.suggest_categorical('rnn_hidden_size', [128, 256, 384, 512, 640, 800])
@@ -230,7 +232,7 @@ def main():
     # Load data once
     logging.info("Loading data...")
     config = Config(subject_num=args.subject)
-    train_loader, valid_loader, test_loader = get_dataloaders(config,probe_map_path='../config/Precision_map_v2.xml')
+    train_loader, valid_loader, test_loader = get_radial_dataloaders(config)
     dataloaders = (train_loader, valid_loader, test_loader)
     logging.info("Data loaded successfully")
 

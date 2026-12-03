@@ -12,6 +12,8 @@ dependencies = [
     "ezmsg",
     "CorticomUnits",
     "scikit-posthocs",
+    "optuna",
+    "optuna-dashboard"
 ]
 
 [build-system]
